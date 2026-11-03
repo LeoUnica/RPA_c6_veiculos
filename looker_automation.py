@@ -824,7 +824,9 @@ def _selecionar_ano(final_page: Page, ano: int):
     final_page.wait_for_timeout(500)
 
 
-def apply_safra_mes_filter(final_page: Page, periodo: str = "mes_atual", ano: int | None = None):
+def apply_safra_mes_filter(
+    final_page: Page, periodo: str = "mes_atual", ano: int | None = None, ultimos_dias: int | None = None,
+):
     """
     Abre o painel de filtros e configura "Safra Mês" (sempre o primeiro
     filtro do painel - mesmo truque de regex "^is " usado em Número de
@@ -839,6 +841,10 @@ def apply_safra_mes_filter(final_page: Page, periodo: str = "mes_atual", ano: in
           - Caso especial (`deve_usar_janela_curta_safra_mes()`): muda para
             "is in the last" + "3" + "days", para não perder a apuração de
             fim do mês anterior quando não houve dia útil antes do dia 01.
+          - `ultimos_dias` informado (recuperação manual, ver
+            `--comissao-ultimos-dias` no main.py): "is in the last" +
+            `ultimos_dias` + "days" - recupera o fechamento do mês anterior
+            quando a automação ficou dias sem rodar na virada de mês.
       - "ano": ano específico (`ano`, obrigatório nesse caso) - "is in the
         year {ano}" (ver `_selecionar_ano`). Usado pelo fluxo diário/
         mensal de "meta_financiamento_seguro" (ano corrente, buscando o
@@ -858,15 +864,21 @@ def apply_safra_mes_filter(final_page: Page, periodo: str = "mes_atual", ano: in
         final_page.wait_for_timeout(500)
         return
 
-    if deve_usar_janela_curta_safra_mes():
+    if ultimos_dias is None and deve_usar_janela_curta_safra_mes():
+        ultimos_dias = 3
+        motivo = "janela curta - virada de mês sem dia útil antes"
+    else:
+        motivo = "recuperação manual"
+
+    if ultimos_dias is not None:
         # já abre em "is in the last" por padrão - só ajusta número e unidade
-        final_page.locator('input[type="number"]').first.fill("3")
+        final_page.locator('input[type="number"]').first.fill(str(ultimos_dias))
         final_page.wait_for_timeout(300)
         unidade = final_page.locator('input[type="text"][role="combobox"]').nth(1)
         unidade.click(force=True)
         final_page.wait_for_timeout(500)
         final_page.get_by_text("days", exact=True).first.click(force=True)
-        logger.info("Safra Mês: usando janela curta 'is in the last 3 days' (virada de mês sem dia útil antes).")
+        logger.info("Safra Mês: usando 'is in the last %d days' (%s).", ultimos_dias, motivo)
     else:
         final_page.get_by_text("is in the last", exact=True).first.click(force=True)
         final_page.wait_for_timeout(800)
@@ -1057,14 +1069,21 @@ def download_comissao_a_vista_report(context: BrowserContext, page: Page, base: 
     sistema (`config.periodo_referencia_atual`), isso já vale
     automaticamente contanto que as duas bases rodem dentro do mesmo mês
     civil (não precisa passar período explícito entre elas).
+
+    Se `base["ultimos_dias"]` vier preenchido (só via `--comissao-ultimos-dias`
+    no main.py), busca os últimos N dias em vez do mês atual.
     """
-    ano_ref, mes_ref = config.periodo_referencia_atual()
-    logger.info(
-        "Base 'Comissão à Vista': usando referência %02d/%d (mesmo mês/ano do relatório Analítico).",
-        mes_ref, ano_ref,
-    )
+    ultimos_dias = base.get("ultimos_dias")
+    if ultimos_dias:
+        logger.info("Base 'Comissão à Vista': recuperação manual dos últimos %d dias.", ultimos_dias)
+    else:
+        ano_ref, mes_ref = config.periodo_referencia_atual()
+        logger.info(
+            "Base 'Comissão à Vista': usando referência %02d/%d (mesmo mês/ano do relatório Analítico).",
+            mes_ref, ano_ref,
+        )
     final_page = open_apuracao_comissao_a_vista(context, page, base)
-    apply_safra_mes_filter(final_page)
+    apply_safra_mes_filter(final_page, ultimos_dias=ultimos_dias)
     update_report_data(final_page)
     path = download_comissao_a_vista_spreadsheet(final_page, base["id"], base["secao_tabela"])
     final_page.close()
@@ -1140,6 +1159,41 @@ def download_ano_fechado_report(context: BrowserContext, page: Page, base_id: st
 
 
 MAX_TENTATIVAS_POR_BASE = 5  # toda base tenta pelo menos 5x antes de ser considerada falha/pulada (ver download_bases)
+MAX_TENTATIVAS_LOGIN = 3  # login no portal C6 (ver _login_com_retry)
+ESPERA_ENTRE_TENTATIVAS_LOGIN_SEGUNDOS = 15 * 60
+
+
+def _login_com_retry(context: BrowserContext) -> tuple[Page, str | None]:
+    """
+    Faz o login no portal C6 em até `MAX_TENTATIVAS_LOGIN` tentativas,
+    esperando `ESPERA_ENTRE_TENTATIVAS_LOGIN_SEGUNDOS` entre uma e outra -
+    só tenta de novo se a anterior falhar (ex: portal fora do ar/lento e
+    `page.goto` estourando o timeout). Cada tentativa usa uma aba nova, para
+    não herdar estado (nem o handler de dialog) da tentativa que falhou.
+    Retorna a aba logada e o aviso de senha (ver `login`); se todas
+    falharem, relança o erro da última.
+    """
+    for tentativa in range(1, MAX_TENTATIVAS_LOGIN + 1):
+        page = context.new_page()
+        try:
+            return page, login(page)
+        except Exception:
+            try:
+                page.close()
+            except Exception:
+                pass
+            if tentativa == MAX_TENTATIVAS_LOGIN:
+                logger.error(
+                    "Falha no login do portal C6 (tentativa %d/%d, desistindo).",
+                    tentativa, MAX_TENTATIVAS_LOGIN,
+                )
+                raise
+            logger.warning(
+                "Falha no login do portal C6 (tentativa %d/%d) - tentando de novo em %d min...",
+                tentativa, MAX_TENTATIVAS_LOGIN, ESPERA_ENTRE_TENTATIVAS_LOGIN_SEGUNDOS // 60,
+                exc_info=True,
+            )
+            time.sleep(ESPERA_ENTRE_TENTATIVAS_LOGIN_SEGUNDOS)
 
 
 def download_bases(bases: list[dict], headless: bool = True, relatorio=None) -> dict[str, Path]:
@@ -1168,10 +1222,8 @@ def download_bases(bases: list[dict], headless: bool = True, relatorio=None) -> 
         # (o Looker colapsa itens que não cabem), e o clique em "Analítico"
         # (`apply_analitico_filters`) nunca encontra o elemento.
         context = browser.new_context(accept_downloads=True, viewport={"width": 1600, "height": 900})
-        page = context.new_page()
-
         try:
-            aviso_senha = login(page)
+            page, aviso_senha = _login_com_retry(context)
             if aviso_senha and relatorio is not None:
                 relatorio.aviso_senha = aviso_senha
             for base in bases:

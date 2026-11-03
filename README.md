@@ -270,6 +270,7 @@ ano fechado (ex: 2025) nunca é escrito de novo depois de carregado.
 ## 🛡️ Tratamento de erros e resiliência
 
 - **Isolamento entre bases**: uma exceção durante navegação, download ou tratamento de uma base é capturada, logada e a execução segue para a próxima base — nenhuma falha isolada interrompe `--all`/`--frequencia`.
+- **Retry automático no login**: se o login no portal C6 falhar (ex: portal fora do ar ou lento), tenta de novo até `looker_automation.MAX_TENTATIVAS_LOGIN` (3) vezes, esperando 15 min (`ESPERA_ENTRE_TENTATIVAS_LOGIN_SEGUNDOS`) entre elas. Só tenta de novo se a anterior falhar; esgotadas as 3, nenhuma base é baixada.
 - **Retry automático em toda base**: qualquer falha técnica/de navegação é tentada de novo automaticamente até `looker_automation.MAX_TENTATIVAS_POR_BASE` (5) vezes por base, antes de ser considerada "pulada". Um download com sucesso mas planilha vazia **não** entra nesse retry — é o comportamento esperado quando não há dados no período.
 - **Retry em arquivo bloqueado**: se a planilha estiver aberta no Excel ou o OneDrive ainda estiver sincronizando, a gravação tenta de novo automaticamente por até ~2 minutos antes de falhar com uma mensagem clara.
 - **Trava de execução única**: um arquivo de trava (criação atômica, sem condição de corrida) impede duas execuções simultâneas sobre os mesmos arquivos — importante porque a automação roda a partir de uma pasta sincronizada pelo OneDrive.
@@ -362,6 +363,10 @@ python main.py --frequencia diaria
 python main.py --frequencia semanal_segunda
 python main.py --frequencia mensal
 
+# Comissão à Vista: recuperar o fechamento do mês anterior depois de dias
+# sem rodar na virada de mês (busca os últimos N dias em vez do mês atual)
+python main.py --base comissao_a_vista --comissao-ultimos-dias 10
+
 # Carga única de um ano fechado de histórico (ex: 2025)
 python backfill_ano_fechado.py --base meta_financiamento_seguro --ano 2025
 
@@ -374,6 +379,7 @@ python looker_automation.py --base numero_contratos --debug
 | `--base <id>` | Testar/rodar uma única base isoladamente |
 | `--all` | Rodar as 5 bases em sequência, com um único login (é o que o agendamento diário chama) |
 | `--frequencia diaria \| semanal_segunda \| mensal` | Rodar só as bases daquela frequência |
+| `--comissao-ultimos-dias N` | Comissão à Vista buscar os últimos N dias em vez do mês atual. Use quando a automação ficou sem rodar na virada de mês: as outras 4 bases já buscam o ano inteiro e se recuperam sozinhas, mas a Comissão só busca o mês atual. N deve cobrir desde o último dia com sucesso até hoje |
 | `backfill_ano_fechado.py` | Carregar uma única vez um ano fechado de histórico |
 | `--debug` (em `looker_automation.py`) | Abrir o navegador visível para depurar a navegação passo a passo |
 

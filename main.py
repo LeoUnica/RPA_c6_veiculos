@@ -7,6 +7,10 @@ Uso:
     python main.py --frequencia diaria             # roda só as bases diárias
                                                      (útil para agendar no
                                                      Task Scheduler / cron)
+    python main.py --base comissao_a_vista --comissao-ultimos-dias 10
+                                                   # recupera o fechamento do mês
+                                                     anterior (ex: após dias sem
+                                                     rodar na virada de mês)
 """
 
 import argparse
@@ -205,7 +209,14 @@ def main():
     group.add_argument("--frequencia", choices=["diaria", "semanal", "semanal_segunda", "mensal"],
                         help="roda todas as bases dessa frequência")
     parser.add_argument("--debug", action="store_true", help="abre o navegador visível em vez de headless")
+    parser.add_argument(
+        "--comissao-ultimos-dias", type=int, metavar="N",
+        help="Comissão à Vista: busca os últimos N dias em vez do mês atual "
+             "(recupera o fechamento do mês anterior após dias sem rodar na virada de mês)",
+    )
     args = parser.parse_args()
+    if args.comissao_ultimos_dias is not None and args.comissao_ultimos_dias < 1:
+        parser.error("--comissao-ultimos-dias precisa ser 1 ou mais")
 
     if args.base:
         modo = f"--base {args.base}"
@@ -213,6 +224,8 @@ def main():
         modo = "--all"
     else:
         modo = f"--frequencia {args.frequencia}"
+    if args.comissao_ultimos_dias:
+        modo += f" --comissao-ultimos-dias {args.comissao_ultimos_dias}"
     relatorio = notifier.RelatorioExecucao(modo=modo)
 
     try:
@@ -232,6 +245,15 @@ def main():
         bases_to_run = config.BASES
     else:
         bases_to_run = [b for b in config.BASES if b["frequencia"] == args.frequencia]
+
+    if args.comissao_ultimos_dias:
+        # cópia do dict - não altera config.BASES
+        bases_to_run = [
+            {**b, "ultimos_dias": args.comissao_ultimos_dias} if b["id"] == "comissao_a_vista" else b
+            for b in bases_to_run
+        ]
+        if not any(b["id"] == "comissao_a_vista" for b in bases_to_run):
+            logger.warning("--comissao-ultimos-dias ignorado: a base Comissão à Vista não está nesta execução.")
 
     try:
         with _trava_execucao_unica():
