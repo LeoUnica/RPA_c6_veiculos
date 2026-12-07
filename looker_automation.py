@@ -128,6 +128,37 @@ def _abrir_painel_filtros(final_page: Page):
     final_page.wait_for_timeout(1500)
 
 
+def _clicar_filtro_do_painel(final_page: Page, rotulo: str | None = None):
+    """
+    Clica no chip de valor de um filtro DENTRO do painel "Filters"
+    (`section[aria-label="Dashboard Filters"]`, chips
+    `[data-testid="filter-token"]`). Com `rotulo`, mira o filtro pelo nome
+    (o chip tem `aria-labelledby="filter-label-<rótulo>"`); sem ele, o
+    primeiro filtro do painel.
+
+    Antes era `get_by_text(re.compile(r"^is ")).first` na página toda - em
+    27/11/2026 um controle de filtro "is in the last 2 months" foi
+    adicionado ao CORPO do Painel Carteira, vinha antes no DOM e o robô
+    passou a clicar nele (as 5 tentativas de Carteira e Parceiros falharam
+    esperando a opção "year"). Se o seletor do painel não achar nada, cai
+    no método antigo com aviso.
+    """
+    chips = final_page.locator('section[aria-label="Dashboard Filters"] [data-testid="filter-token"]')
+    if rotulo:
+        chips = chips.and_(final_page.locator(f'[aria-labelledby="filter-label-{rotulo}"]'))
+    try:
+        chips.first.wait_for(state="visible", timeout=15000)
+    except Exception:
+        logger.warning(
+            "Filtro %s não encontrado pelo seletor do painel 'Dashboard Filters' - "
+            "usando fallback (primeiro texto 'is ...' da página). Vale revalidar o seletor.",
+            f"'{rotulo}'" if rotulo else "(primeiro do painel)",
+        )
+        final_page.get_by_text(re.compile(r"^is "), exact=False).first.click()
+        return
+    chips.first.click()
+
+
 def _confirmar_dados_cadastrais_se_necessario(page: Page):
     """
     Depois do login, o portal às vezes exige passar por uma tela
@@ -362,7 +393,7 @@ def apply_analitico_filters(final_page: Page, filtros: dict):
     # não um id fixo reaproveitável. "Tipo Exibição" é sempre o primeiro
     # filtro do painel, então o primeiro chip que começa com "is " é o
     # dele - continua sendo o seletor mais confiável disponível aqui.
-    final_page.get_by_text(re.compile(r"^is "), exact=False).first.click()
+    _clicar_filtro_do_painel(final_page)
     final_page.wait_for_timeout(500)
     final_page.get_by_text(filtros["tipo_exibicao"], exact=True).click()
     final_page.wait_for_timeout(500)
@@ -402,7 +433,7 @@ def apply_analitico_filters_ano_fechado(final_page: Page, tipo_exibicao: str, an
 
     _abrir_painel_filtros(final_page)
 
-    final_page.get_by_text(re.compile(r"^is "), exact=False).first.click()
+    _clicar_filtro_do_painel(final_page)
     final_page.wait_for_timeout(500)
     final_page.get_by_text(tipo_exibicao, exact=True).click()
     final_page.wait_for_timeout(500)
@@ -525,11 +556,20 @@ def _selecionar_intervalo_customizado_dt_relatorio(final_page: Page, data_inicio
 
 def update_report_data(final_page: Page):
     """
-    Clica no botão 'Update' para atualizar os dados do relatório. Usa
-    `aria-labelledby="page-freshness-indicator"` - atributo semântico
-    fixo, topo da hierarquia de seletores.
+    Clica no botão de atualizar ("Reload"/"Update", ao lado de "3h ago")
+    para atualizar os dados do relatório.
+
+    Em 07/12/2026 o Looker mudou esse botão: o antigo
+    `aria-labelledby="page-freshness-indicator"` virou
+    `id="dashboard-run-button"` + `aria-describedby="page-freshness-indicator"`,
+    e todas as bases falharam. Aceita o formato novo e o antigo.
     """
-    final_page.locator('button[aria-labelledby="page-freshness-indicator"]').click()
+    botao = (
+        final_page.locator("#dashboard-run-button")
+        .or_(final_page.locator('button[aria-describedby="page-freshness-indicator"]'))
+        .or_(final_page.locator('button[aria-labelledby="page-freshness-indicator"]'))
+    )
+    botao.first.click()
     # espera fixa: networkidle não é confiável nesse dashboard (polling
     # contínuo em segundo plano) - não há uma condição específica de DOM
     # que sinalize "dados atualizados", então o sleep aqui é necessário.
@@ -853,7 +893,7 @@ def apply_safra_mes_filter(
     """
     _abrir_painel_filtros(final_page)
 
-    final_page.get_by_text(re.compile(r"^is "), exact=False).first.click()
+    _clicar_filtro_do_painel(final_page)
     final_page.wait_for_timeout(800)
 
     if periodo == "ano":
@@ -963,7 +1003,7 @@ def apply_referencia_year_filter(final_page: Page):
     """
     _abrir_painel_filtros(final_page)
 
-    final_page.get_by_text(re.compile(r"^is "), exact=False).first.click()
+    _clicar_filtro_do_painel(final_page, "Referência")
     final_page.wait_for_timeout(800)
 
     unidade = final_page.locator('input[type="text"][role="combobox"]').nth(1)

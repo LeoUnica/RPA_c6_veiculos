@@ -561,6 +561,203 @@ def _outlook_habilitado() -> bool:
     return os.getenv("MAIL_OUTLOOK", "true").strip().lower() != "false"
 
 
+class OutlookTimeoutError(Exception):
+    """O Outlook não respondeu dentro do tempo limite."""
+
+
+def _outlook_timeout_s() -> float:
+    try:
+        return float(os.getenv("MAIL_OUTLOOK_TIMEOUT", "120"))
+    except ValueError:
+        return 120.0
+
+
+# --- Saúde do Outlook ------------------------------------------------------
+# Nesta máquina, um Outlook aberto SEM janela (`OUTLOOK.EXE -Embedding`, que
+# é o que o COM sobe quando um script chama o Outlook e ele não está aberto -
+# esta RPA, h11e-core e AutomacaoDigioStorm fazem isso) acaba travando e
+# para de responder ao COM (23/11 e 26/11/2026). Só volta a funcionar
+# aberto normalmente, com janela. As funções abaixo garantem isso.
+
+_OUTLOOK_EXE_PADRAO = r"C:\Program Files\Microsoft Office\Root\Office16\OUTLOOK.EXE"
+TAREFA_OUTLOOK = os.getenv("MAIL_OUTLOOK_TAREFA", "RPA - Abrir Outlook")
+def _caminho_outlook() -> str:
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\OUTLOOK.EXE",
+        ) as k:
+            caminho = winreg.QueryValue(k, None)
+            if caminho and Path(caminho).exists():
+                return caminho
+    except OSError:
+        pass
+    return _OUTLOOK_EXE_PADRAO
+
+
+def _processos_outlook() -> list[tuple[int, bool]]:
+    """
+    [(pid, embedding)] de cada OUTLOOK.EXE. `embedding=True` = instância
+    aberta pelo COM sem janela (`-Embedding`), a que trava nesta máquina.
+    (O título de janela do tasklist não é confiável aqui: mostra "N/A" até
+    para o Outlook com a Caixa de Entrada visível.)
+    """
+    import subprocess
+
+    comando = (
+        "Get-CimInstance Win32_Process -Filter \"Name='OUTLOOK.EXE'\" | "
+        "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }"
+    )
+    try:
+        saida = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", comando],
+            capture_output=True, text=True, timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout
+    except Exception:
+        logger.warning("Não foi possível listar os processos do Outlook.", exc_info=True)
+        return []
+    procs = []
+    for linha in saida.splitlines():
+        pid, _, cmd = linha.partition("|")
+        try:
+            procs.append((int(pid.strip()), "-embedding" in cmd.lower()))
+        except ValueError:
+            continue
+    return procs
+
+
+def _outlook_responde_com(timeout: float = 30) -> bool:
+    """Testa o COM do Outlook num processo separado (um travamento não contamina este)."""
+    import subprocess
+    import sys
+
+    codigo = (
+        "import win32com.client as w;"
+        "o=w.Dispatch('Outlook.Application');"
+        "print(o.Session.Accounts.Count)"
+    )
+    try:
+        r = subprocess.run(
+            [sys.executable, "-c", codigo], capture_output=True, text=True,
+            timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return r.returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+    except Exception:
+        logger.warning("Teste de COM do Outlook falhou.", exc_info=True)
+        return False
+
+
+def _abrir_outlook_visivel() -> None:
+    import subprocess
+
+    # Aberto como filho deste processo, o Outlook fica no mesmo job object e
+    # é encerrado junto quando a RPA termina. Por isso ele é aberto pela
+    # tarefa agendada sob demanda TAREFA_OUTLOOK (ação = OUTLOOK.EXE), que o
+    # mantém num processo independente.
+    sem_janela = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    r = subprocess.run(
+        ["schtasks", "/run", "/tn", TAREFA_OUTLOOK],
+        capture_output=True, text=True, timeout=30, creationflags=sem_janela,
+    )
+    if r.returncode != 0:
+        logger.warning(
+            "Tarefa agendada '%s' indisponível (%s) - abrindo o Outlook direto "
+            "(pode fechar junto com a RPA).", TAREFA_OUTLOOK, (r.stderr or r.stdout).strip(),
+        )
+        subprocess.Popen([_caminho_outlook()], close_fds=True)
+
+
+def _reiniciar_outlook_visivel(espera_max: float = 300) -> bool:
+    import subprocess
+    import time
+
+    pids = [pid for pid, _ in _processos_outlook()]
+    if pids:
+        logger.warning("Encerrando Outlook travado/sem janela (PID %s).", ", ".join(map(str, pids)))
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "OUTLOOK.EXE"], capture_output=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        time.sleep(5)
+    logger.info("Abrindo o Outlook com janela (%s).", _caminho_outlook())
+    _abrir_outlook_visivel()
+    limite = time.monotonic() + espera_max
+    time.sleep(15)
+    while time.monotonic() < limite:
+        # Só testa o COM com um Outlook "normal" já de pé - com ele fechado,
+        # o próprio teste subiria uma instância -Embedding.
+        procs = _processos_outlook()
+        if procs and not any(emb for _, emb in procs) and _outlook_responde_com(30):
+            logger.info("Outlook reaberto e respondendo.")
+            return True
+        time.sleep(10)
+    logger.error("Outlook reaberto mas não respondeu em %.0fs.", espera_max)
+    return False
+
+
+def garantir_outlook_pronto(forcar_reinicio: bool = False) -> bool:
+    """
+    Garante um Outlook aberto COM janela e respondendo ao COM, reabrindo-o
+    se estiver fechado, sem janela (-Embedding) ou travado. Nunca levanta
+    exceção. Retorna True se o Outlook ficou pronto.
+    """
+    if not _outlook_habilitado() or os.name != "nt":
+        return False
+    try:
+        if not forcar_reinicio:
+            procs = _processos_outlook()
+            if not procs:
+                logger.info("Outlook fechado - abrindo com janela para o envio do e-mail.")
+            elif any(emb for _, emb in procs):
+                logger.warning("Outlook aberto SEM janela (-Embedding) - costuma travar; reabrindo.")
+            elif _outlook_responde_com(30):
+                return True
+            else:
+                logger.warning("Outlook com janela mas não responde ao COM - reabrindo.")
+        return _reiniciar_outlook_visivel()
+    except Exception:
+        logger.exception("Falha ao preparar o Outlook.")
+        return False
+
+
+def _enviar_via_outlook_com_timeout(relatorio: RelatorioExecucao, anexos: list[_Anexo]) -> bool:
+    """
+    Roda `_enviar_via_outlook` numa thread daemon com tempo limite. Sem isso,
+    um Outlook travado (pedido de login, aviso de segurança, sincronização
+    presa) bloqueia a chamada COM para sempre e o Agendador de Tarefas só
+    mata o processo ao estourar o limite da tarefa (ocorreu em 23/11/2026).
+    Se estourar, a thread é abandonada (daemon - não impede o processo de
+    encerrar) e o chamador segue para o próximo canal.
+    """
+    import threading
+
+    resultado: dict = {}
+
+    def _alvo() -> None:
+        try:
+            resultado["ok"] = _enviar_via_outlook(relatorio, anexos)
+        except BaseException as exc:  # repassado para a thread principal
+            resultado["erro"] = exc
+
+    timeout = _outlook_timeout_s()
+    t = threading.Thread(target=_alvo, name="envio-outlook", daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        raise OutlookTimeoutError(
+            f"Outlook não respondeu em {timeout:.0f}s (provável janela/aviso pendente "
+            "no Outlook desta máquina - reabra o Outlook)."
+        )
+    if "erro" in resultado:
+        raise resultado["erro"]
+    return resultado.get("ok", False)
+
+
 def _enviar_via_outlook(relatorio: RelatorioExecucao, anexos: list[_Anexo]) -> bool:
     import tempfile
 
@@ -635,9 +832,17 @@ def enviar_relatorio(relatorio: RelatorioExecucao) -> bool:
 
     if _outlook_habilitado():
         try:
-            return _enviar_via_outlook(relatorio, anexos)
+            return _enviar_via_outlook_com_timeout(relatorio, anexos)
         except ImportError:
             logger.warning("Canal Outlook indisponível: pywin32 não instalado (pip install pywin32).")
+        except OutlookTimeoutError as exc:
+            logger.error("Falha ao enviar via Outlook Desktop: %s", exc)
+            logger.info("Reabrindo o Outlook e tentando o envio mais uma vez.")
+            if garantir_outlook_pronto(forcar_reinicio=True):
+                try:
+                    return _enviar_via_outlook_com_timeout(relatorio, anexos)
+                except Exception:
+                    logger.exception("Falha ao enviar via Outlook Desktop (2ª tentativa).")
         except Exception:
             logger.exception("Falha ao enviar via Outlook Desktop.")
 

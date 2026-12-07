@@ -239,6 +239,10 @@ def main():
         notifier.enviar_relatorio(relatorio)
         raise
 
+    # Deixa o Outlook aberto com janela e respondendo antes de começar, para
+    # o e-mail final não travar (ver notifier.garantir_outlook_pronto).
+    notifier.garantir_outlook_pronto()
+
     if args.base:
         bases_to_run = [config.get_base_by_id(args.base)]
     elif args.all:
