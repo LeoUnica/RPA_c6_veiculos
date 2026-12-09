@@ -304,14 +304,29 @@ def _clicar_link_relatorio_e_abrir_popup(
     às cegas, já que só o link de verdade tem esse role) e só caímos para
     ".nth(1)" por posição se o role não resolver sozinho.
     """
+    # Desde 12/2026 cada link do catálogo é um <a> com ícone + texto + "›"
+    # (nome acessível "🔎 Carteira ›"), então role+nome exato não casa e a
+    # contagem de posição varia conforme o título do card (o card de
+    # Carteira passou a se chamar "Consulta, Carteira e Credenciamento",
+    # sobrando só UM elemento "Carteira"). O seletor mais estável é o <a>
+    # que contém um elemento com o texto exato.
+    link_com_texto = (
+        f"link contendo texto '{texto_link}'",
+        lambda: catalogo.get_by_role("link").filter(
+            has=catalogo.get_by_text(texto_link, exact=True)
+        ).first,
+    )
     if indice == 0:
         tentativas = [
+            link_com_texto,
             (f"texto '{texto_link}'", lambda: catalogo.get_by_text(texto_link, exact=True)),
         ]
     else:
         tentativas = [
+            link_com_texto,
             (f"role link '{texto_link}'", lambda: catalogo.get_by_role("link", name=texto_link, exact=True)),
             (f"texto '{texto_link}' (posição {indice})", lambda: catalogo.get_by_text(texto_link, exact=True).nth(indice)),
+            (f"texto '{texto_link}' (último)", lambda: catalogo.get_by_text(texto_link, exact=True).last),
         ]
 
     with context.expect_page(timeout=10000) as popup_info:
